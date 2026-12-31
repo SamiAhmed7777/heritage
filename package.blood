@@ -1,0 +1,6 @@
+Package {
+    name: "heritage"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "dripdrop", source: .Git { url: "https://github.com/SamiAhmed7777/dripdrop.git", rev: "5713fa8817e7cf233cd126741bb81ac54eccdbbe" } }]
+}

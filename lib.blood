@@ -1,0 +1,144 @@
+namespace heritage
+@derive(std.Json, Eq)
+pub struct Record {
+    pub path: str
+    pub digest: str
+    pub size: u64
+    pub version: u64
+}
+pub struct Blob { digest: str, data: Vec<u8> }
+pub struct Vault {
+    entries: Vec<Record>
+    blobs: Vec<Blob>
+    bytes: u64
+}
+@derive(Copy, Eq, Show)
+pub enum Error { InvalidPath, StaleVersion, Missing, Limit, BadTransfer }
+priv fn valid_segment(s: [u8]) -> bool {
+    if s.len() == 0 || s.len() > 64 || s[s.len()-1] == 46 { return false }
+    let base_end = s.len()
+    for i in 0..s.len() { if s[i] == 46 { base_end = i; break } }
+    let base = s[0..base_end]
+    if base == b"con" || base == b"prn" || base == b"aux" || base == b"nul" { return false }
+    if base.len() == 4 && (base[0..3] == b"com" || base[0..3] == b"lpt") && base[3] >= 49 && base[3] <= 57 { return false }
+    true
+}
+pub fn valid_path(path: str) -> bool {
+    let b: [u8] = path
+    if b.len() == 0 || b.len() > 200 || b[0] == 47 || b[b.len()-1] == 47 { return false }
+    let segment = 0u64
+    let start = 0u64
+    let at = 0u64
+    let first = true
+    for c in b {
+        // Portable lower-case ASCII path subset. No hidden paths, percent
+        // escapes, Windows drive names or parent-directory traversal.
+        if c == 47 {
+            if segment == 0 || !valid_segment(b[start..at]) { return false }
+            start = at + 1
+            segment = 0
+            first = true
+        } else {
+            if first && !(c >= 97 && c <= 122 || c >= 48 && c <= 57) { return false }
+            if !(c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 45 || c == 95 || c == 46) { return false }
+            // Disallow dot at all positions adjacent to another dot by
+            // rejecting the pattern before the loop below.
+            segment += 1
+            first = false
+        }
+        at += 1
+    }
+    if path.contains("..") || path.ends_with(".") || path.contains("./") { return false }
+    valid_segment(b[start..b.len()])
+}
+pub fn new_vault() -> Vault { Vault { entries: Vec.with_capacity(8), blobs: Vec.with_capacity(8), bytes: 0 } }
+pub fn stored_bytes(v: Vault) -> u64 { v.bytes }
+pub fn latest(v: Vault, path: str) -> Option<Record> {
+    let n = v.entries.len()
+    for i in 0..n {
+        let r = v.entries[n-1-i]
+        if r.path == path { return .Some(r.clone()) }
+    }
+    .None
+}
+pub fn version(v: Vault, path: str, n: u64) -> Option<Record> {
+    for r in v.entries { if r.path == path && r.version == n { return .Some(r.clone()) } }
+    .None
+}
+pub fn read_version(v: Vault, path: str, n: u64) -> Vec<u8> fails { Error } {
+    let r = version(v, path, n) ?? fail .Missing
+    for blob in v.blobs { if blob.digest == r.digest { return blob.data.clone() } }
+    fail .Missing
+}
+pub fn put(mut v: Vault, path: str, data: [u8], expected: u64) -> Record fails { Error } {
+    if !valid_path(path) { fail .InvalidPath }
+    let prior = latest(v, path)
+    let old = match prior { .Some(r) => r.version, .None => 0u64 }
+    if expected != old { fail .StaleVersion }
+    if v.entries.len() >= 1024 || old == std.u64.MAX || data.len() > dripdrop.MAX_FILE { fail .Limit }
+    let hash = dripdrop.digest(data)
+    let found = for blob in v.blobs { if blob.digest == hash { break true } } else { false }
+    if !found {
+        if data.len() > 32*1024*1024 - v.bytes { fail .Limit }
+        let bytes: Vec<u8> = Vec.with_capacity(data.len())
+        for b in data { bytes.push(b) }
+        v.blobs.push(Blob { digest: hash.clone(), data: move bytes })
+        v.bytes += data.len()
+    }
+    let r = Record { path: path.clone(), digest: hash, size: data.len(), version: old+1 }
+    v.entries.push(r.clone())
+    r
+}
+pub fn import_verified(mut v: Vault, path: str, move transfer: dripdrop.Receiver, expected: u64) -> Record fails { Error } {
+    let data = dripdrop.finish(move transfer) ?? fail .BadTransfer
+    put(mut v, path, data, expected)?
+}
+pub fn restore(mut v: Vault, path: str, target: u64, expected: u64) -> Record fails { Error } {
+    let old = read_version(v, path, target)?
+    put(mut v, path, old, expected)?
+}
+pub fn current(v: Vault) -> Vec<Record> {
+    let out: Vec<Record> = Vec.with_capacity(v.entries.len())
+    for r in v.entries {
+        let found = for i in 0..out.len() {
+            if out[i].path == r.path { out[i] = r.clone(); break true }
+        } else { false }
+        if !found { out.push(r.clone()) }
+    }
+    out
+}
+test "versions, deduplication and restore preserve history" {
+    let v = new_vault()
+    assert put(mut v, "docs/a.txt", b"old", 0)?.version == 1
+    assert put(mut v, "docs/a.txt", b"new", 1)?.version == 2
+    assert put(mut v, "docs/b.txt", b"new", 0)?.version == 1
+    assert stored_bytes(v) == 6
+    assert read_version(v, "docs/a.txt", 1)? == b"old"
+    assert restore(mut v, "docs/a.txt", 1, 2)?.version == 3
+    assert stored_bytes(v) == 6
+    assert current(v).len() == 2
+}
+test "stale or invalid writes do not alter storage" {
+    let v = new_vault()
+    put(mut v, "docs/a", b"abc", 0)?
+    assert (try put(mut v, "docs/a", b"new", 0)).is_err()
+    assert (try put(mut v, "../secret", b"bad", 0)).is_err()
+    assert (try put(mut v, "docs//a", b"bad", 0)).is_err()
+    assert !valid_path("docs/con.txt")
+    assert !valid_path("lpt1/file")
+    assert stored_bytes(v) == 3 && current(v).len() == 1
+}
+test "DripDrop independent consumer imports verified content" {
+    let v = new_vault()
+    let r = dripdrop.resume(move dripdrop.create_manifest(b"abcdef", 3)?, b"abc")?
+    dripdrop.append(mut r, 1, b"def")?
+    let result = import_verified(mut v, "inbox/file", move r, 0)?
+    assert result.digest == dripdrop.digest(b"abcdef")
+    assert read_version(v, "inbox/file", 1)? == b"abcdef"
+}
+test "incomplete transfers cannot create storage versions" {
+    let v = new_vault()
+    let r = dripdrop.receive(move dripdrop.create_manifest(b"secret", 3)?)?
+    assert (try import_verified(mut v, "inbox/file", move r, 0)).is_err()
+    assert current(v).len() == 0
+}
