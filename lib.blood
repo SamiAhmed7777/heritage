@@ -142,3 +142,115 @@ test "incomplete transfers cannot create storage versions" {
     assert (try import_verified(mut v, "inbox/file", move r, 0)).is_err()
     assert current(v).len() == 0
 }
+
+// Portable, versioned checkpoint. Hex keeps arbitrary binary data lossless.
+@derive(std.Json)
+pub struct SavedBlob { pub digest: str, pub hex: str }
+@derive(std.Json)
+pub struct Snapshot { pub schema: u64, pub records: Vec<Record>, pub blobs: Vec<SavedBlob> }
+@derive(std.Json)
+pub struct Envelope { pub checksum: str, pub payload: str }
+pub const MAX_CHECKPOINT: u64 = 70*1024*1024
+
+pub fn checkpoint(v: Vault) -> str {
+    let blobs: Vec<SavedBlob> = Vec.with_capacity(v.blobs.len())
+    for b in v.blobs {
+        blobs.push(SavedBlob { digest: b.digest.clone(), hex: std.enc.hex_str(b.data) })
+    }
+    let payload = std.json.encode(Snapshot { schema: 1, records: v.entries.clone(), blobs: move blobs })
+    std.json.encode(Envelope { checksum: dripdrop.digest(std.bytes.of_str(payload)), payload: move payload })
+}
+
+// Rebuild from validated records, never trust serialized counters or paths.
+// Hash every distinct blob once to avoid repeated work on deduplicated versions.
+pub fn reopen(data: str) -> Vault fails { Error } {
+    if data.len() > MAX_CHECKPOINT { fail .Limit }
+    let envelope = std.json.decode<Envelope>(data) ?? fail .BadTransfer
+    if dripdrop.digest(std.bytes.of_str(envelope.payload)) != envelope.checksum { fail .BadTransfer }
+    let snapshot = std.json.decode<Snapshot>(envelope.payload) ?? fail .BadTransfer
+    if snapshot.schema != 1 || snapshot.records.len() > 1024 || snapshot.blobs.len() > 1024 { fail .Limit }
+    let decoded: Vec<Blob> = Vec.with_capacity(snapshot.blobs.len())
+    let total = 0u64
+    for b in snapshot.blobs {
+        if b.hex.len() > 2*dripdrop.MAX_FILE || b.hex.len()%2 != 0 || !std.enc.is_lower_hex(b.hex) && !b.hex.is_empty() { fail .BadTransfer }
+        for prior in decoded { if prior.digest == b.digest { fail .BadTransfer } }
+        let bytes = std.enc.hex_decode_vec(b.hex) ?? fail .BadTransfer
+        if bytes.len() > 32*1024*1024-total { fail .Limit }
+        if dripdrop.digest(bytes) != b.digest { fail .BadTransfer }
+        total += bytes.len()
+        decoded.push(Blob { digest: b.digest.clone(), data: move bytes })
+    }
+    let v = new_vault()
+    for r in snapshot.records {
+        if !valid_path(r.path) || r.version == 0 { fail .BadTransfer }
+        let previous = match latest(v, r.path) { .Some(prior) => prior.version, .None => 0u64 }
+        if r.version != previous+1 { fail .StaleVersion }
+        let found = for b in decoded {
+            if b.digest == r.digest {
+                if b.data.len() != r.size { fail .BadTransfer }
+                break true
+            }
+        } else { false }
+        if !found { fail .BadTransfer }
+        v.entries.push(r.clone())
+    }
+    for b in decoded {
+        let used = for r in v.entries { if r.digest == b.digest { break true } } else { false }
+        if !used { fail .BadTransfer }
+    }
+    v.blobs = move decoded
+    v.bytes = total
+    v
+}
+
+// Trusted private directory, one writer. Atomic rename, not fsync durability.
+pub fn save_checkpoint(v: Vault, path: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let data = checkpoint(v)
+    if data.len() > MAX_CHECKPOINT { fail .Limit }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(data))?
+}
+pub fn load_checkpoint(path: str) -> Vault needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CHECKPOINT)?
+    reopen(data.to_str()?)?
+}
+
+test "checkpoint round trip preserves binary history deduplication and optimistic revisions" {
+    let v = new_vault()
+    put(mut v,"a.bin",[0u8,255,1],0)?
+    put(mut v,"a.bin",[],1)?
+    put(mut v,"b.bin",[0u8,255,1],0)?
+    let restored = reopen(checkpoint(v))?
+    assert stored_bytes(restored) == 3
+    assert read_version(restored,"a.bin",1)? == [0u8,255,1]
+    assert read_version(restored,"a.bin",2)?.len() == 0
+    assert (try put(mut restored,"a.bin",b"stale",1)).is_err()
+    assert restore(mut restored,"a.bin",1,2)?.version == 3
+}
+
+test "checkpoint corruption and valid-checksum invalid record rejected" {
+    let v = new_vault()
+    put(mut v,"a",b"abc",0)?
+    let original = checkpoint(v)
+    assert (try reopen("${original}x")).is_err()
+    let env = std.json.decode<Envelope>(original)?
+    assert (try reopen(std.json.encode(Envelope { checksum: "bad", payload: env.payload.clone() }))).is_err()
+    let snapshot = std.json.decode<Snapshot>(env.payload)?
+    snapshot.records[0].version = 2
+    let payload = std.json.encode(snapshot)
+    assert (try reopen(std.json.encode(Envelope { checksum: dripdrop.digest(std.bytes.of_str(payload)), payload: move payload }))).is_err()
+}
+
+test "filesystem checkpoint replacement and reload through upstream MemFs" {
+    provide { std.sys.MemFs } {
+        let v = new_vault()
+        put(mut v,"docs/a",b"first",0)?
+        save_checkpoint(v,"/heritage.json")?
+        let first = load_checkpoint("/heritage.json")?
+        assert read_version(first,"docs/a",1)? == b"first"
+        put(mut first,"docs/a",b"second",1)?
+        save_checkpoint(first,"/heritage.json")?
+        let reopened = load_checkpoint("/heritage.json")?
+        assert read_version(reopened,"docs/a",1)? == b"first"
+        assert read_version(reopened,"docs/a",2)? == b"second"
+    }
+}
